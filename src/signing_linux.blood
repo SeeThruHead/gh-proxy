@@ -1,0 +1,69 @@
+namespace ghproxy.signing.linux
+
+@target(os: "linux")
+pub shareable extern service Crypto {
+    fn buffer() -> u64 = "BIO_s_mem"
+    fn new_buffer(kind: u64) -> u64 = "BIO_new"
+    fn buffer_of(@ptr bytes: [u8], n: i32) -> u64 = "BIO_new_mem_buf"
+    fn read(b: u64, @ptr mut out: [u8], n: i32) -> i32 = "BIO_read"
+    fn free_buffer(b: u64) = "BIO_free_all"
+    fn generate(library: u64, properties: u64, kind: std.ffi.CStr, ... curve: std.ffi.CStr) -> u64 = "EVP_PKEY_Q_keygen"
+    fn write_key(b: u64, key: u64) -> i32 = "i2d_PrivateKey_bio"
+    fn read_key(b: u64, out: u64) -> u64 = "d2i_PrivateKey_bio"
+    fn free_key(key: u64) = "EVP_PKEY_free"
+    fn new_digest() -> u64 = "EVP_MD_CTX_new"
+    fn free_digest(d: u64) = "EVP_MD_CTX_free"
+    fn sha256() -> u64 = "EVP_sha256"
+    fn start_signing(d: u64, out: u64, hash: u64, engine: u64, key: u64) -> i32 = "EVP_DigestSignInit"
+    fn sign(d: u64, @ptr mut out: [u8], mut n: u64, @ptr data: [u8], len: u64) -> i32 = "EVP_DigestSign"
+    fn process(option: i32, ... value: i64) -> i32 = "prctl"
+}
+
+const DUMPABLE: i32 = 4
+const DER_LENGTH: u64 = 121
+const PRIVATE_AT: u64 = 7
+const POINT_AT: u64 = 56
+const BEFORE_PRIVATE: [u8; 7] = [48, 119, 2, 1, 1, 4, 32]
+const BEFORE_POINT: [u8; 17] = [160, 10, 6, 8, 42, 134, 72, 206, 61, 3, 1, 7, 161, 68, 3, 66, 0]
+
+pub fn hide_memory() needs { Crypto } { let _ = Crypto.process(DUMPABLE, 0) }
+
+pub fn new_key() -> Vec<u8> needs { Crypto } fails { ghproxy.signing.Failure } {
+    let key = Crypto.generate(0, 0, c"EC", c"P-256")
+    if key == 0 { fail ghproxy.signing.Failure { why: "OpenSSL couldn't make an SSH key" } }
+    let buffer = Crypto.new_buffer(Crypto.buffer())
+    let _ = Crypto.write_key(buffer, key)
+    let der: Vec<u8> = Vec.filled(256, 0u8)
+    let n = Crypto.read(buffer, mut der, 256)
+    Crypto.free_buffer(buffer)
+    Crypto.free_key(key)
+    if n.to_u64() != DER_LENGTH { fail ghproxy.signing.Failure { why: "OpenSSL made an unexpected kind of key" } }
+    let out = std.bytes.Bytes.with_capacity(ghproxy.signing.KEY_LENGTH)
+    out.push_bytes(der.view_of()[POINT_AT..DER_LENGTH])
+    out.push_bytes(der.view_of()[PRIVATE_AT..PRIVATE_AT + 32])
+    out.into_vec()
+}
+
+pub fn sign(key: [u8], data: [u8]) -> Vec<u8> needs { Crypto } fails { ghproxy.signing.Failure } {
+    let der = std.bytes.Bytes.with_capacity(DER_LENGTH)
+    der.push_bytes(BEFORE_PRIVATE)
+    der.push_bytes(key[ghproxy.signing.POINT_LENGTH..ghproxy.signing.KEY_LENGTH])
+    der.push_bytes(BEFORE_POINT)
+    der.push_bytes(key[0..ghproxy.signing.POINT_LENGTH])
+    let raw = der.into_vec()
+    let source = Crypto.buffer_of(raw, raw.len().to_i32())
+    let opened = Crypto.read_key(source, 0)
+    Crypto.free_buffer(source)
+    std.crypto.Secret.wipe(std.crypto.Secret.from_mut(mut raw))
+    if opened == 0 { fail ghproxy.signing.Failure { why: "the SSH key is damaged" } }
+    let digest = Crypto.new_digest()
+    let out: Vec<u8> = Vec.filled(80, 0u8)
+    let n: u64 = 80
+    let started = Crypto.start_signing(digest, 0, Crypto.sha256(), 0, opened)
+    let signed = if started == 1 { Crypto.sign(digest, mut out, mut n, data, data.len()) } else { 0 }
+    Crypto.free_digest(digest)
+    Crypto.free_key(opened)
+    if signed != 1 { fail ghproxy.signing.Failure { why: "OpenSSL refused to sign" } }
+    out.truncate(n)
+    move out
+}

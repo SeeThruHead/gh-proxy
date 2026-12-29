@@ -1,0 +1,91 @@
+namespace ghproxy.connection
+
+pub struct Failure { why: str }
+impl std.Show for Failure { fn show(x: Self, mut s: str) { s.push(x.why) } }
+
+@derive(Copy) pub struct Connection { priv handle: u64, priv socket: i32 }
+
+@repr(C) @derive(Copy) pub struct Watched { socket: i32, wanted: i16, happened: i16 }
+
+pub shareable extern service Curl {
+    fn start_up(flags: i64) -> i32 = "curl_global_init"
+    fn new() -> u64 = "curl_easy_init"
+    fn set_text(h: u64, option: i32, ... value: std.ffi.CStr) -> i32 = "curl_easy_setopt"
+    fn set_number(h: u64, option: i32, ... value: i64) -> i32 = "curl_easy_setopt"
+    fn connect(h: u64) -> i32 = "curl_easy_perform"
+    fn socket(h: u64, info: i32, ... mut out: i32) -> i32 = "curl_easy_getinfo"
+    fn send(h: u64, @ptr bytes: [u8], n: u64, mut sent: u64) -> i32 = "curl_easy_send"
+    fn recv(h: u64, @ptr mut bytes: [u8], n: u64, mut got: u64) -> i32 = "curl_easy_recv"
+    fn close(h: u64) = "curl_easy_cleanup"
+    fn wait(mut watched: Watched, count: u64, timeout_ms: i32) -> i32 = "poll"
+}
+
+const URL: i32 = 10002
+const PROXY: i32 = 10004
+const TRUSTED_AUTHORITY: i32 = 10065
+const CONNECT_ONLY: i32 = 141
+const CONNECT_TIMEOUT_SECONDS: i32 = 78
+const NO_SIGNALS: i32 = 99
+const HTTP_VERSION: i32 = 84
+const HTTP_1_1: i64 = 2
+const ACTIVE_SOCKET: i32 = 5242924
+const NOT_YET: i32 = 81
+const READABLE: i16 = 1
+const WRITABLE: i16 = 4
+const PATIENCE_MS: i32 = 120000
+
+pub fn start_up() needs { Curl } { let _ = Curl.start_up(3) }
+
+pub fn open(origin: str, authority_file: Option<str>) -> Connection needs { Curl } fails { Failure } {
+    let handle = Curl.new()
+    let code: i32 = -1
+    provide { std.mem.Arena } {
+        let url = std.ffi.CStr.from_str(origin) catch { _ => fail Failure { why: "unusual address" } }
+        let _ = Curl.set_text(handle, URL, url)
+        let _ = Curl.set_text(handle, PROXY, c"")
+        let _ = Curl.set_number(handle, CONNECT_ONLY, 1)
+        let _ = Curl.set_number(handle, NO_SIGNALS, 1)
+        let _ = Curl.set_number(handle, CONNECT_TIMEOUT_SECONDS, 20)
+        let _ = Curl.set_number(handle, HTTP_VERSION, HTTP_1_1)
+        if authority_file is .Some(path) {
+            let file = std.ffi.CStr.from_str(path) catch { _ => fail Failure { why: "unusual certificate path" } }
+            let _ = Curl.set_text(handle, TRUSTED_AUTHORITY, file)
+        }
+        code = Curl.connect(handle)
+    }
+    let socket: i32 = -1
+    let _ = Curl.socket(handle, ACTIVE_SOCKET, mut socket)
+    if code != 0 || socket < 0 {
+        Curl.close(handle)
+        fail Failure { why: "couldn't reach $origin (curl error $code)" }
+    }
+    Connection { handle, socket }
+}
+
+pub fn send(c: Connection, bytes: [u8]) needs { Curl } fails { Failure } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let sent: u64 = 0
+        let code = Curl.send(c.handle, bytes[at..bytes.len()], bytes.len() - at, mut sent)
+        if code == NOT_YET { wait(c, WRITABLE)? } else if code != 0 { fail Failure { why: "lost the connection" } }
+        at += sent
+    }
+}
+
+pub fn receive(c: Connection, mut buffer: Vec<u8>) -> u64 needs { Curl } fails { Failure } {
+    loop {
+        let got: u64 = 0
+        let room = buffer.len()
+        let code = Curl.recv(c.handle, mut buffer, room, mut got)
+        if code == 0 { break got }
+        if code != NOT_YET { fail Failure { why: "lost the connection" } }
+        wait(c, READABLE)?
+    }
+}
+
+pub fn close(c: Connection) needs { Curl } { Curl.close(c.handle) }
+
+priv fn wait(c: Connection, wanted: i16) needs { Curl } fails { Failure } {
+    let watched = Watched { socket: c.socket, wanted, happened: 0 }
+    if Curl.wait(mut watched, 1, PATIENCE_MS) <= 0 { fail Failure { why: "no answer in two minutes" } }
+}

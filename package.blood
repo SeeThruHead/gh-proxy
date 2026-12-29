@@ -2,7 +2,10 @@ Package {
     name: "ghproxy"
     entry: "ghproxy.main"
     ffi: Ffi {
-        symbols: ["dlsym", "memcpy", "ptrace", "CF*", "Sec*"]
-        macos: Link { frameworks: ["Security", "CoreFoundation", "CFNetwork"] }
+        symbols: ["curl_*", "poll", "ptrace", "prctl", "dlsym", "memcpy", "CF*", "Sec*", "EVP_*", "BIO_*", "d2i_PrivateKey_bio", "i2d_PrivateKey_bio"]
+        common: Link { libs: ["curl"] }
+        macos: Link { frameworks: ["Security", "CoreFoundation"] }
+        linux: Link { libs: ["crypto"] }
     }
+    toolchain: "0.0.26"
 }

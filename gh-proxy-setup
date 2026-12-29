@@ -1,0 +1,257 @@
+#!/bin/bash
+set -euo pipefail
+
+usage() {
+  cat << USAGE
+Usage: gh-proxy-setup [options]
+
+  --openbao ADDRESS PATH   keep the token and SSH key in OpenBao, for example
+                           --openbao https://bao.example.lan:8200 secret/gh-proxy
+  --certificate FILE       the certificate authority OpenBao's certificate is signed by
+  --with-token             read a GitHub token from standard input instead of signing in
+  --remove                 stop the proxy and delete it, with the secrets on this computer
+
+Run it again after an upgrade. It keeps your sign-in and SSH key.
+USAGE
+}
+
+stop_with() {
+  echo "gh-proxy-setup: $1" >&2
+  exit 1
+}
+
+here=$(cd "$(dirname "$0")" && pwd)
+program=/usr/local/libexec/gh-proxy
+gh_config="${GH_CONFIG_DIR:-$HOME/.config/gh}"
+address=""
+place=""
+certificate=""
+with_token=no
+remove=no
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --openbao)
+      [ $# -ge 3 ] || stop_with "--openbao needs an address and a path"
+      address="${2%/}" place="$3"
+      shift 3
+      ;;
+    --certificate)
+      [ $# -ge 2 ] || stop_with "--certificate needs a file"
+      certificate="$2"
+      shift 2
+      ;;
+    --with-token) with_token=yes; shift ;;
+    --remove) remove=yes; shift ;;
+    -h | --help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+  esac
+done
+
+[ "$(id -u)" -ne 0 ] || stop_with "run this as yourself, not as root. It asks for your password when it needs it"
+
+case "$(uname -s)" in
+  Darwin)
+    folder=/var/db/gh-proxy
+    service_user=_ghproxy
+    group=staff
+    root_group=wheel
+    label=com.seethruhead.gh-proxy
+    unit="/Library/LaunchDaemons/$label.plist"
+    ;;
+  Linux)
+    folder=/var/lib/gh-proxy
+    service_user=gh-proxy
+    group=$(id -gn)
+    root_group=root
+    unit=/etc/systemd/system/gh-proxy.service
+    ;;
+  *) stop_with "this needs macOS or Linux" ;;
+esac
+
+on_a_mac() { [ "$(uname -s)" = Darwin ]; }
+
+add_user() {
+  if id "$service_user" > /dev/null 2>&1; then return; fi
+  if ! on_a_mac; then
+    sudo useradd --system --no-create-home --home-dir "$folder" --shell /usr/sbin/nologin "$service_user"
+    return
+  fi
+  local number=350
+  while dscl . -list /Users UniqueID | awk '{print $2}' | grep -x "$number" > /dev/null; do number=$((number + 1)); done
+  sudo dscl . -create "/Users/$service_user"
+  sudo dscl . -create "/Users/$service_user" UniqueID "$number"
+  sudo dscl . -create "/Users/$service_user" PrimaryGroupID 20
+  sudo dscl . -create "/Users/$service_user" UserShell /usr/bin/false
+  sudo dscl . -create "/Users/$service_user" NFSHomeDirectory "$folder"
+  sudo dscl . -create "/Users/$service_user" RealName "GitHub Proxy"
+  sudo dscl . -create "/Users/$service_user" IsHidden 1
+}
+
+stop_service() {
+  if on_a_mac; then
+    sudo launchctl bootout "system/$label" 2> /dev/null || true
+  else
+    sudo systemctl disable --now gh-proxy 2> /dev/null || true
+  fi
+}
+
+write_mac_service() {
+  sudo tee "$unit" > /dev/null << PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>$label</string>
+  <key>UserName</key><string>$service_user</string>
+  <key>GroupName</key><string>$group</string>
+  <key>ProgramArguments</key><array><string>$program</string><string>serve</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+</dict></plist>
+PLIST
+}
+
+write_linux_service() {
+  sudo tee "$unit" > /dev/null << UNIT
+[Unit]
+Description=GitHub Proxy
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=$service_user
+Group=$group
+ExecStart=$program serve
+Restart=always
+RestartSec=5
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=$folder
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
+
+start_service() {
+  if on_a_mac; then
+    write_mac_service
+    sudo chown "root:$root_group" "$unit"
+    sudo chmod 644 "$unit"
+    for _ in 1 2 3 4 5; do
+      if sudo launchctl bootstrap system "$unit" 2> /dev/null; then return; fi
+      sleep 1
+    done
+    stop_with "macOS wouldn't start the service"
+  fi
+  write_linux_service
+  sudo systemctl daemon-reload
+  sudo systemctl enable --now gh-proxy
+}
+
+wait_for_service() {
+  for _ in $(seq 1 20); do
+    if "$program" status > /dev/null 2>&1; then return; fi
+    sleep 1
+  done
+  stop_with "the proxy didn't start. Try: sudo -u $service_user $program serve"
+}
+
+as_service() { (cd / && sudo -u "$service_user" "$program" "$@"); }
+
+keep_in_openbao() {
+  local mount="${place%%/*}" path="${place#*/}" trusted="" role secret
+  [[ "$address" =~ ^https://[A-Za-z0-9._:-]+$ ]] || stop_with "OpenBao's address has to look like https://bao.example.lan:8200"
+  [[ "$place" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+$ ]] || stop_with "the path has to look like secret/gh-proxy"
+  if [ -n "$certificate" ]; then
+    sudo install -o root -g "$root_group" -m 644 "$certificate" "$folder/openbao-certificate.pem"
+    trusted=",\"certificate\":\"$folder/openbao-certificate.pem\""
+  fi
+  printf '{"openbao":{"address":"%s","mount":"%s","path":"%s"%s}}\n' "$address" "$mount" "$path" "$trusted" | sudo tee "$folder/config.json" > /dev/null
+  read -r -p "AppRole role ID: " role
+  read -r -s -p "AppRole secret ID: " secret
+  echo
+  [[ "$role$secret" =~ ^[A-Za-z0-9._-]+$ ]] || stop_with "those don't look like a role ID and a secret ID"
+  printf '{"role_id":"%s","secret_id":"%s"}' "$role" "$secret" | sudo -u "$service_user" tee "$folder/private/openbao-login" > /dev/null
+}
+
+remove_everything() {
+  stop_service
+  sudo rm -f "$unit" "$program"
+  sudo rm -rf "$folder"
+  if on_a_mac; then
+    sudo dscl . -delete "/Users/$service_user" 2> /dev/null || true
+  else
+    sudo systemctl daemon-reload
+    sudo userdel "$service_user" 2> /dev/null || true
+  fi
+  if [ "$(gh config get http_unix_socket 2> /dev/null || true)" = "$folder/gh.sock" ]; then
+    gh config set http_unix_socket ""
+    gh auth logout --hostname github.com > /dev/null 2>&1 || true
+  fi
+  echo "Removed. Run gh auth login to sign gh in again."
+  echo "If you ran gh-proxy-use-ssh, also undo what it changed in ~/.ssh/config and ~/.gitconfig."
+}
+
+switch_gh_over() {
+  local trial user
+  trial=$(mktemp -d)
+  printf 'version: "1"\nhttp_unix_socket: %s\n' "$folder/gh.sock" > "$trial/config.yml"
+  user=$(GH_CONFIG_DIR="$trial" GH_TOKEN=placeholder gh api graphql -f query='{viewer{login}}' --jq .data.viewer.login)
+  rm -rf "$trial"
+  [ -n "$user" ] || stop_with "GitHub didn't answer through the proxy, so gh is unchanged"
+  echo "The proxy works, signed in as $user."
+  if [ "$(gh config get http_unix_socket 2> /dev/null || true)" = "$folder/gh.sock" ]; then return; fi
+  gh auth logout --hostname github.com --user "$user" > /dev/null 2>&1 || true
+  if grep '^github.com:' "$gh_config/hosts.yml" > /dev/null 2>&1; then
+    stop_with "gh is still signed in to github.com with another account. Run gh auth logout, then run this again"
+  fi
+  mkdir -p "$gh_config"
+  gh config set http_unix_socket "$folder/gh.sock"
+  printf 'github.com:\n    git_protocol: ssh\n    user: %s\n    oauth_token: placeholder\n' "$user" >> "$gh_config/hosts.yml"
+  chmod 600 "$gh_config/hosts.yml"
+}
+
+if [ "$remove" = yes ]; then
+  remove_everything
+  exit 0
+fi
+
+command -v gh > /dev/null || stop_with "gh isn't installed"
+[ -x "$here/gh-proxy" ] || stop_with "gh-proxy should be next to this script"
+
+token=""
+if [ "$with_token" = yes ]; then read -r token; fi
+
+echo "Your password is needed to give the proxy its own user."
+sudo -v
+
+add_user
+stop_service
+sudo mkdir -p /usr/local/libexec "$folder/private"
+sudo chown "root:$root_group" /usr/local/libexec
+sudo chown "$service_user:$group" "$folder" "$folder/private"
+sudo chmod 750 "$folder"
+sudo chmod 700 "$folder/private"
+sudo install -o root -g "$root_group" -m 755 "$here/gh-proxy" "$program"
+if on_a_mac; then sudo codesign -f -s - -o runtime -i "$label" "$program" 2> /dev/null; fi
+
+if [ -n "$address" ]; then keep_in_openbao; fi
+as_service make-ssh-key
+if [ -n "$token" ]; then printf '%s' "$token" | as_service save-token; fi
+as_service signed-in || as_service login
+
+start_service
+wait_for_service
+switch_gh_over
+
+echo
+echo "gh is done. For SSH, add this key at https://github.com/settings/ssh/new, once as an"
+echo "authentication key and once as a signing key. Then run gh-proxy-use-ssh owner/repo with a"
+echo "private repository to check it against."
+echo
+cat "$folder/github.pub"

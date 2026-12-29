@@ -2,11 +2,17 @@ namespace ghproxy.message
 
 pub struct Header { name: str, value: str }
 pub struct Request { method: str, target: str, headers: Vec<Header>, body: Vec<u8> }
+pub struct Reply { status: u64, body: Vec<u8> }
 
 @derive(Eq, Show) pub enum Unread { More, Bad(str) }
 
 const LARGEST_HEAD: u64 = 65536
 const LARGEST_BODY: u64 = 67108864
+
+const FORWARDED: [str; 11] = [
+    "accept", "accept-encoding", "content-type", "user-agent", "x-github-api-version", "graphql-features",
+    "if-none-match", "if-modified-since", "range", "time-zone", "x-github-next-global-id",
+]
 
 pub fn Request.header(r: Request, name: str) -> str {
     for h in r.headers { if h.name == name { return h.value.clone() } }
@@ -18,15 +24,16 @@ pub fn parse(raw: [u8]) -> Result<Request, Unread> {
     if head_end == raw.len() { return .Err(if raw.len() > LARGEST_HEAD { .Bad("headers too large") } else { .More }) }
     let head = std.text.from_utf8_slice(raw[0..head_end]) catch { _ => return .Err(.Bad("unreadable headers")) }
     let lines = [line.clone() for line in head.split("\r\n")]
+    for line in lines { if line.contains("\n") || line.contains("\r") { return .Err(.Bad("unreadable headers")) } }
     let first = [word.clone() for word in lines[0].split(" ")]
-    if first.len() != 3 || !first[2].starts_with("HTTP/1.") { return .Err(.Bad("not HTTP")) }
+    if first.len() != 3 || !first[2].starts_with("HTTP/1.") || !first[1].starts_with("/") { return .Err(.Bad("not HTTP")) }
     let headers: Vec<Header> = []
     let length: u64 = 0
     let lengths: u64 = 0
     for i in 1..lines.len() {
         let line = lines[i].clone()
         let colon = line.find(":") ?? 0
-        if colon == 0 || line.contains("\n") || line.contains("\r") { return .Err(.Bad("unreadable headers")) }
+        if colon == 0 { return .Err(.Bad("unreadable headers")) }
         let name = line[0..colon].lower()
         let value = line[colon + 1..line.len()].trim().clone()
         if name == "transfer-encoding" { return .Err(.Bad("chunked uploads aren't supported")) }
@@ -44,17 +51,67 @@ pub fn parse(raw: [u8]) -> Result<Request, Unread> {
     .Ok(Request { method: first[0].clone(), target: first[1].clone(), headers: move headers, body: std.slice.to_vec(raw[from..from + length]) })
 }
 
-pub fn relayed_head(raw: [u8]) -> str {
-    let text = std.text.from_utf8_lossy(raw)
-    let out = ""
-    for line in text.split("\r\n") {
-        let lower = line.lower()
-        if line.is_empty() || lower.starts_with("transfer-encoding:") || lower.starts_with("connection:") || lower.starts_with("keep-alive:") { continue }
-        out.push(line)
-        out.push("\r\n")
-    }
-    out.push("Connection: close\r\n\r\n")
+pub fn encode(host: str, r: Request, secret_header: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(r.body.len() + 1024)
+    out.push_str("${r.method} ${r.target} HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n")
+    for h in r.headers { if is_forwarded(h.name) { out.push_str("${h.name}: ${h.value}\r\n") } }
+    out.push_bytes(secret_header)
+    if !r.body.is_empty() || r.method == "POST" || r.method == "PUT" || r.method == "PATCH" { out.push_str("Content-Length: ${r.body.len()}\r\n") }
+    out.push_str("\r\n")
+    out.push_bytes(r.body)
     move out
+}
+
+pub fn status_of(raw: [u8]) -> u64 {
+    if raw.len() < 12 { return 0 }
+    let digits = std.text.from_utf8_lossy(raw[9..12])
+    std.num.parse_u64(digits) ?? 0
+}
+
+pub fn read_reply(raw: [u8]) -> Option<Reply> {
+    let head_end = std.bytes.find(raw, 0, raw.len(), b"\r\n\r\n")
+    if head_end == raw.len() { return .None }
+    let head = std.text.from_utf8_lossy(raw[0..head_end]).lower()
+    let rest = raw[head_end + 4..raw.len()]
+    let body = if head.contains("transfer-encoding: chunked") { unchunked(rest) } else { Option.Some(std.slice.to_vec(rest)) }
+    match move body {
+        .Some(bytes) => .Some(Reply { status: status_of(raw), body: move bytes })
+        .None => .None
+    }
+}
+
+priv fn unchunked(raw: [u8]) -> Option<Vec<u8>> {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    loop {
+        let line_end = std.bytes.find(raw, at, raw.len(), b"\r\n")
+        if line_end == raw.len() { return .None }
+        let .Some(size) = hex_size(raw[at..line_end]) else { return .None }
+        if size == 0 { break }
+        let from = line_end + 2
+        if size > raw.len() || from + size + 2 > raw.len() { return .None }
+        out.push_bytes(raw[from..from + size])
+        at = from + size + 2
+    }
+    .Some(out.into_vec())
+}
+
+priv fn hex_size(line: [u8]) -> Option<u64> {
+    let size: u64 = 0
+    let digits: u64 = 0
+    for c in line {
+        if c == ';' { break }
+        let value = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        digits += 1
+        if digits > 8 { return .None }
+        size = size * 16 + value.to_u64()
+    }
+    if digits == 0 { .None } else { .Some(size) }
+}
+
+priv fn is_forwarded(name: str) -> bool {
+    for known in FORWARDED { if known == name { return true } }
+    false
 }
 
 pub fn answer(status: str, message: str) -> str {

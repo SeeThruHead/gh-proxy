@@ -1,77 +1,107 @@
 namespace ghproxy
 
+const VERSION: str = "0.1.0"
 const GH_CLIENT: str = "178c6fc778ccc68e1d6a"
 const WORKERS: u64 = 9
 const SSH_WORKERS: u64 = 3
-const DEFAULT_FOLDER: str = "/var/db/gh-proxy"
-const POINT_LENGTH: u64 = 65
 
 @derive(std.Json) struct DeviceCode { device_code: str, user_code: str, verification_uri: str, interval: u64 }
 
-priv fn folder() -> str needs { std.sys.Env } { std.sys.Env.var("GH_PROXY_FOLDER") ?? DEFAULT_FOLDER }
+priv fn folder() -> str needs { std.sys.Env } {
+    std.sys.Env.var("GH_PROXY_FOLDER") ?? if std.os.target() is .MacOs { "/var/db/gh-proxy" } else { "/var/lib/gh-proxy" }
+}
 
 priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        provide { ghproxy.apple.Mac } {
-            ghproxy.apple.refuse_debuggers()
-            let args = std.os.args()
-            let command = if args.is_empty() { "" } else { args[0].clone() }
-            try {
-                match command {
-                    "login" => login()?
-                    "make-ssh-key" => make_ssh_key()?
-                    "serve" => serve()?
-                    "status" => say(ask_status()?)
-                    _ => { say("gh-proxy login | make-ssh-key | serve | status"); return 2 }
-                }
-                0
-            } catch {
-                ghproxy.vault.Failure { why } => { say("gh-proxy: $why"); 1 }
-                std.sys.IoError { path, .. } => { say("gh-proxy: can't use $path"); 1 }
-            }
+    provide { std.sys.Host, std.tasks.PoolTasks, ghproxy.connection.Curl } {
+        if std.os.target() is .MacOs {
+            provide { ghproxy.signing.mac.Loader, ghproxy.signing.mac.Core, ghproxy.signing.mac.Keys, ghproxy.signing.Signing.Mac } { run() }
+        } else {
+            provide { ghproxy.signing.linux.Crypto, ghproxy.signing.Signing.Linux } { run() }
         }
     }
 }
 
-priv fn hide(name: str, secret: [u8]) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
-    let private = "${folder()}/private"
-    if !std.sys.Fs.exists(private)? { std.sys.Fs.create_dir_mode(private, 448)? }
-    std.sys.Fs.write_atomic("$private/$name", secret)?
+priv fn run() -> u8 needs { ghproxy.signing.Signing, ghproxy.connection.Curl, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.tasks.Tasks } {
+    ghproxy.signing.Signing.hide_memory()
+    ghproxy.connection.start_up()
+    let args = std.os.args()
+    let command = if args.is_empty() { "" } else { args[0].clone() }
+    try {
+        match command {
+            "login" => login()?
+            "make-ssh-key" => make_ssh_key()?
+            "save-token" => save_token()?
+            "signed-in" => return if signed_in()? { 0 } else { 1 }
+            "serve" => serve()?
+            "status" => std.sys.Stdio.write_out("${ask_status()?}\n")?
+            "--version" => say("gh-proxy $VERSION")
+            _ => { say("gh-proxy status | --version\nRun gh-proxy-setup to install it."); return 2 }
+        }
+        0
+    } catch {
+        ghproxy.connection.Failure { why } => { say("gh-proxy: $why"); 1 }
+        ghproxy.signing.Failure { why } => { say("gh-proxy: $why"); 1 }
+        ghproxy.secrets.Failure { why } => { say("gh-proxy: $why"); 1 }
+        std.sys.IoError { path, .. } => { say("gh-proxy: can't use $path"); 1 }
+    }
 }
 
-priv fn make_ssh_key() needs { ghproxy.apple.Mac, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { ghproxy.vault.Failure, std.sys.IoError } {
-    if std.sys.Fs.exists("${folder()}/private/ssh-key")? { return say("Keeping the SSH key that is already there.") }
-    let key = ghproxy.vault.new_ssh_key()?
-    hide("ssh-key", key.private)?
-    std.sys.Fs.write_atomic("${folder()}/github.pub", "${ghproxy.ssh.public_line(key.point)}\n")?
+priv fn make_ssh_key() needs { ghproxy.signing.Signing, ghproxy.connection.Curl, std.sys.Fs, std.sys.Env } fails { ghproxy.signing.Failure, ghproxy.secrets.Failure, std.sys.IoError } {
+    let source = ghproxy.secrets.source_in(folder())?
+    let existing = source.existing_ssh_key()?
+    let key = match move existing {
+        .Some(kept) => kept
+        .None => {
+            let made = ghproxy.signing.Signing.new_key()?
+            source.save_ssh_key(made)?
+            made
+        }
+    }
+    std.sys.Fs.write_atomic("${folder()}/github.pub", "${ghproxy.ssh.public_line(ghproxy.signing.whole(key)?[0..ghproxy.signing.POINT_LENGTH])}\n")?
 }
 
-priv fn login() needs { ghproxy.apple.Mac, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { ghproxy.vault.Failure, std.sys.IoError } {
+priv fn save_token() needs { ghproxy.connection.Curl, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { ghproxy.secrets.Failure, std.sys.IoError } {
+    let source = ghproxy.secrets.source_in(folder())?
+    let token = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut token)? != 0 {}
+    source.save_token(token.view_of())?
+}
+
+priv fn signed_in() -> bool needs { ghproxy.connection.Curl, std.sys.Fs, std.sys.Env } fails { ghproxy.connection.Failure, ghproxy.secrets.Failure, std.sys.IoError } {
+    let source = ghproxy.secrets.source_in(folder())?
+    let .Some(token) = source.existing_token()? else { return false }
+    let request = ghproxy.message.Request { method: "GET", target: "/rate_limit", headers: [ghproxy.message.Header { name: "user-agent", value: "gh-proxy" }], body: [] }
+    let reply = ghproxy.upstream.ask("https://api.github.com", .None, request, "Authorization: Bearer ${std.text.from_utf8_lossy(token)}\r\n")?
+    reply.status == 200
+}
+
+priv fn login() needs { ghproxy.connection.Curl, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { ghproxy.connection.Failure, ghproxy.secrets.Failure, std.sys.IoError } {
+    let source = ghproxy.secrets.source_in(folder())?
     let answer = post("/login/device/code", "client_id=$GH_CLIENT&scope=repo%20read%3Aorg%20workflow%20gist")?
-    let code: DeviceCode = std.json.decode(answer) catch { _ => fail ghproxy.vault.Failure { why: "GitHub wouldn't start a sign-in" } }
+    let code: DeviceCode = std.json.decode_bytes(answer) catch { _ => fail ghproxy.connection.Failure { why: "GitHub wouldn't start a sign-in" } }
     say("Open ${code.verification_uri} and enter ${code.user_code}")
     let wait = code.interval + 1
     for _ in 0..180u64 {
         std.tasks.sleep(std.time.seconds(wait.to_i64())) ?? ()
         let reply = post("/login/oauth/access_token", "client_id=$GH_CLIENT&device_code=${code.device_code}&grant_type=urn:ietf:params:oauth:grant-type:device_code")?
-        let json = std.json.decode_value_bytes(reply, 8) catch { _ => fail ghproxy.vault.Failure { why: "GitHub sent something unreadable" } }
+        let json = std.json.decode_value_bytes(reply, 8) catch { _ => fail ghproxy.connection.Failure { why: "GitHub sent something unreadable" } }
         let granted = json.get("access_token") ?? std.json.Value.Null
         if granted is .Str { value } {
-            hide("token", value)?
+            source.save_token(value)?
             return say("Signed in.")
         }
         let refused = json.get("error") ?? std.json.Value.Null
         if refused is .Str { value } {
             if value == "slow_down" { wait += 5; continue }
-            if value != "authorization_pending" { fail ghproxy.vault.Failure { why: "GitHub said $value" } }
+            if value != "authorization_pending" { fail ghproxy.connection.Failure { why: "GitHub said $value" } }
         }
     }
-    fail ghproxy.vault.Failure { why: "the sign-in ran out of time" }
+    fail ghproxy.connection.Failure { why: "the sign-in ran out of time" }
 }
 
-priv fn post(target: str, form: str) -> str needs { ghproxy.apple.Mac } fails { ghproxy.vault.Failure } {
+priv fn post(target: str, form: str) -> Vec<u8> needs { ghproxy.connection.Curl } fails { ghproxy.connection.Failure } {
     let request = ghproxy.message.Request {
         method: "POST"
         target: target.clone()
@@ -81,16 +111,15 @@ priv fn post(target: str, form: str) -> str needs { ghproxy.apple.Mac } fails { 
         ]
         body: std.bytes.of_str(form)
     }
-    let body = std.bytes.Bytes.new()
-    let _ = ghproxy.upstream.exchange("github.com", request, "") { is_head, bytes => if !is_head { body.push_bytes(bytes) } }?
-    std.text.from_utf8_lossy(body)
+    let reply = ghproxy.upstream.ask("https://github.com", .None, request, "")?
+    reply.body
 }
 
-priv fn serve() needs { ghproxy.apple.Mac, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.tasks.Tasks } fails { ghproxy.vault.Failure, std.sys.IoError } {
-    let token = std.sys.Fs.read("${folder()}/private/token")?
-    let ssh_key = std.sys.Fs.read("${folder()}/private/ssh-key")?
-    if ssh_key.len() <= POINT_LENGTH { fail ghproxy.vault.Failure { why: "the SSH key is damaged" } }
-    let public = ghproxy.ssh.public_blob(ssh_key.view_of()[0..POINT_LENGTH])
+priv fn serve() needs { ghproxy.signing.Signing, ghproxy.connection.Curl, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.tasks.Tasks } fails { ghproxy.signing.Failure, ghproxy.secrets.Failure, std.sys.IoError } {
+    let source = ghproxy.secrets.source_in(folder())?
+    let secrets = source.load()?
+    let secrets_kept = source.place()
+    let public = ghproxy.ssh.public_blob(ghproxy.signing.whole(secrets.ssh_key)?[0..ghproxy.signing.POINT_LENGTH])
     let github = listen("${folder()}/gh.sock")?
     defer std.sys.Net.close_quiet(move github)
     let ssh = listen("${folder()}/ssh.sock")?
@@ -107,7 +136,7 @@ priv fn serve() needs { ghproxy.apple.Mac, std.sys.Fs, std.sys.Env, std.sys.Stdi
             match move next {
                 .Err(_) => {}
                 .Ok(conn) => {
-                    let _ = if is_ssh { try ghproxy.ssh.attend(conn, log, ssh_key, public) } else { try ghproxy.server.attend(conn, log, token) }
+                    let _ = if is_ssh { try ghproxy.ssh.attend(conn, log, secrets.ssh_key, public) } else { try ghproxy.server.attend(conn, log, secrets.token, secrets_kept) }
                     std.sys.Net.close_quiet(move conn)
                 }
             }

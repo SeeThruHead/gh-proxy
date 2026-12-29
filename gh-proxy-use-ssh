@@ -2,13 +2,17 @@
 set -euo pipefail
 
 if [ $# -eq 0 ]; then
-  echo "Name at least one private repository to check the key against: ./use-ssh.sh owner/repo"
+  echo "Name at least one private repository to check the key against: gh-proxy-use-ssh owner/repo"
   exit 2
 fi
 
-folder=/var/db/gh-proxy
+case "$(uname -s)" in
+  Darwin) folder=/var/db/gh-proxy ;;
+  *) folder=/var/lib/gh-proxy ;;
+esac
 mine="$HOME/.config/gh-proxy"
-mkdir -p "$mine"
+mkdir -p "$mine" "$HOME/.ssh"
+chmod 700 "$HOME/.ssh"
 
 cat > "$mine/ssh_config" << CONFIG
 Host github.com
@@ -28,23 +32,28 @@ fi
 
 for repo in "$@"; do
   if ! GIT_SSH_COMMAND="ssh -F $mine/ssh_config -o BatchMode=yes" git ls-remote "git@github.com:$repo.git" HEAD > /dev/null 2>&1; then
-    echo "The key works, but not for $repo yet. On GitHub's SSH keys page, press Configure SSO next to it. Nothing was changed."
+    echo "The key works, but not for $repo yet. If its organisation uses SSO, press Configure SSO next to the key on GitHub's SSH keys page. Nothing was changed."
     exit 1
   fi
 done
 
 config="$HOME/.ssh/config"
 include="Include \"$mine/ssh_config\""
-if ! grep -F -x "$include" "$config" > /dev/null 2>&1; then
-  touch "$config"
-  next=$(mktemp)
-  { echo "$include"; echo; cat "$config"; } > "$next"
+touch "$config"
+if ! grep -F -x "$include" "$config" > /dev/null; then
   cp "$config" "$config.before-gh-proxy"
-  cat "$next" > "$config"
-  rm "$next"
+  { echo "$include"; echo; cat "$config.before-gh-proxy"; } > "$config"
 fi
 
-printf '%s %s\n' "$(git config --global user.email)" "$(cut -d' ' -f1,2 "$folder/github.pub")" >> "$(git config --global gpg.ssh.allowedsignersfile)"
+signers=$(git config --global --type=path gpg.ssh.allowedSignersFile || true)
+if [ -z "$signers" ]; then
+  signers="$mine/allowed_signers"
+  git config --global gpg.ssh.allowedSignersFile "$signers"
+fi
+signer="$(git config --global user.email) $(cut -d' ' -f1,2 "$folder/github.pub")"
+if ! grep -F -x "$signer" "$signers" > /dev/null 2>&1; then echo "$signer" >> "$signers"; fi
+
+git config --global gpg.format ssh
 git config --global user.signingkey "$folder/github.pub"
 git config --global gpg.ssh.program "$mine/ssh-sign"
 git config --global url."git@github.com:".insteadOf "https://github.com/"

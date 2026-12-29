@@ -1,0 +1,121 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: 0.0.26
+  WGPU_VERSION: v29.0.1.1
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install what the build needs
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q clang-19 lld-19 pkg-config libcurl4-openssl-dev libssl-dev \
+            libwayland-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libxkbcommon-dev \
+            libxcb1-dev libxcb-randr0-dev mesa-vulkan-drivers fonts-inter fonts-dejavu-core
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          curl -fsSL -o wgpu.zip "https://github.com/gfx-rs/wgpu-native/releases/download/$WGPU_VERSION/wgpu-linux-x86_64-release.zip"
+          mkdir -p "$HOME/wgpu" && unzip -q wgpu.zip -d "$HOME/wgpu" && rm wgpu.zip
+          mkdir -p "$HOME/cc"
+          printf '#!/bin/sh\nexec clang-19 "$@"\n' > "$HOME/cc/clang"
+          printf '#!/bin/sh\nexec clang-19 -DUI_LINUX_HAS_WGPU=1 -I%s/include -L%s/lib "-Wl,-rpath,\\$ORIGIN" "$@"\n' "$HOME/wgpu" "$HOME/wgpu" > "$HOME/cc/wgpu-clang"
+          chmod +x "$HOME/cc/clang" "$HOME/cc/wgpu-clang"
+      - name: Check and test
+        run: |
+          export BLOOD_CC="$HOME/cc/clang"
+          blood check
+          blood test
+          shellcheck gh-proxy-setup gh-proxy-use-ssh tests/*.sh
+      - name: Build
+        run: |
+          mkdir -p out
+          BLOOD_CC="$HOME/cc/clang" blood build ghproxy.main -o out/gh-proxy
+          (cd window && BLOOD_CC="$HOME/cc/wgpu-clang" blood build window.main -o ../out/gh-proxy-window)
+          cp "$HOME/wgpu/lib/libwgpu_native.so" gh-proxy-setup gh-proxy-use-ssh out/
+      - name: Install it and use it, with the secrets on this machine
+        env:
+          TOKEN: ${{ github.token }}
+        run: tests/installed.sh out linux-files
+      - name: Install it and use it, with the secrets in OpenBao
+        env:
+          TOKEN: ${{ github.token }}
+        run: tests/openbao.sh out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pictures-linux
+          path: pictures
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gh-proxy-linux-x64
+          path: out
+
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check and test
+        run: |
+          blood check
+          blood test
+          (cd window && blood test)
+      - name: Build
+        run: |
+          mkdir -p out
+          blood build ghproxy.main -o out/gh-proxy
+          (cd window && blood build window.main -o ../out/gh-proxy-window)
+          cp gh-proxy-setup gh-proxy-use-ssh out/
+      - name: Install it and use it
+        env:
+          TOKEN: ${{ github.token }}
+        run: tests/installed.sh out macos-files
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pictures-macos
+          path: pictures
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gh-proxy-macos-arm64
+          path: out
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: gh-proxy-*
+          path: built
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          for system in linux-x64 macos-arm64; do
+            cp README.md LICENSE "built/gh-proxy-$system/"
+            chmod +x "built/gh-proxy-$system"/gh-proxy*
+            (cd "built/gh-proxy-$system" && zip -q "$GITHUB_WORKSPACE/gh-proxy-$version-$system.zip" -- *)
+          done
+          sha256sum ./*.zip
+          gh release create "$GITHUB_REF_NAME" ./*.zip --title "$GITHUB_REF_NAME" --notes "macOS arm64 and Linux x64."

@@ -4,7 +4,7 @@ namespace window
 @derive(Copy, Eq) pub enum Win { Main }
 
 @derive(std.Json) pub struct Entry { what: str, outcome: str }
-@derive(std.Json) pub struct Status { recent: Vec<Entry> }
+@derive(std.Json) pub struct Status { secrets_kept: str, recent: Vec<Entry> }
 
 pub enum Proxy { Stopped, Running(Status) }
 pub struct State { proxy: Proxy }
@@ -26,9 +26,13 @@ priv fn shell(_s: State, mut sh: ui.app.Shell<Win, Msg>) {
     sh.every("refresh", std.time.millis(1000), .Refresh)
 }
 
-priv fn ask() -> Proxy needs { std.sys.Unix, std.sys.Net } {
+priv fn folder() -> str needs { std.sys.Env } {
+    std.sys.Env.var("GH_PROXY_FOLDER") ?? if std.os.target() is .MacOs { "/var/db/gh-proxy" } else { "/var/lib/gh-proxy" }
+}
+
+priv fn ask() -> Proxy needs { std.sys.Unix, std.sys.Net, std.sys.Env } {
     try {
-        let conn = std.sys.Unix.connect("/var/db/gh-proxy/gh.sock")?
+        let conn = std.sys.Unix.connect("${folder()}/gh.sock")?
         defer std.sys.Net.close_quiet(move conn)
         std.sys.Net.send(conn, "GET /status HTTP/1.1\r\nHost: gh-proxy\r\n\r\n")?
         let raw = std.bytes.Bytes.new()
@@ -50,7 +54,10 @@ fn draw(_w: Win, s: State, mut v: ui.View<Msg>) {
     let muted = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.muted) })
     let card = v.style(ui.Style { radius: 8.0, bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border), pad: ui.Insets.all(12.0) })
     v.col("root", ui.Box { h: .Fill, gap: 16.0, style: root }) { mut v =>
-        v.text("title", heading(s.proxy), title)
+        v.col("top", ui.Box { gap: 4.0 }) { mut v =>
+            v.text("title", heading(s.proxy), title)
+            v.text("kept", explanation(s.proxy), muted)
+        }
         v.text("recent", "Recent requests", section)
         v.col("log", ui.Box { h: .Fill, gap: 8.0, style: card }) { mut v =>
             if s.proxy is .Running(status) {
@@ -72,5 +79,12 @@ priv fn heading(proxy: Proxy) -> str {
     match proxy {
         .Stopped => "Not running"
         .Running(_) => "Running"
+    }
+}
+
+priv fn explanation(proxy: Proxy) -> str {
+    match proxy {
+        .Stopped => "gh and git can't reach GitHub until it runs. gh-proxy-setup starts it."
+        .Running(status) => "Your GitHub token and SSH key are kept ${status.secrets_kept}."
     }
 }

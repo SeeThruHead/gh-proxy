@@ -1,36 +1,33 @@
 namespace ghproxy.server
 
 @derive(std.Json) pub struct Entry { what: str, outcome: str }
-@derive(std.Json) pub struct Status { recent: Vec<Entry> }
+@derive(std.Json) pub struct Status { secrets_kept: str, recent: Vec<Entry> }
 
 const REMEMBERED: u64 = 40
 
-pub fn attend(conn: std.os.Fd, log: view std.sync.Shared<std.sync.Mutex<Vec<Entry>>>, token: [u8])
-needs { std.sys.Net, ghproxy.apple.Mac } fails { std.sys.IoError } {
+pub fn attend(conn: std.os.Fd, log: view std.sync.Shared<std.sync.Mutex<Vec<Entry>>>, token: [u8], secrets_kept: str)
+needs { std.sys.Net, ghproxy.connection.Curl } fails { std.sys.IoError } {
     let request = match receive(conn)? {
         .Ok(r) => r
         .Err(why) => return std.sys.Net.send(conn, ghproxy.message.answer("400 Bad Request", "gh-proxy: $why"))?
     }
     let host = request.header("host")
-    if host == "gh-proxy" { return std.sys.Net.send(conn, status(log))? }
+    if host == "gh-proxy" { return std.sys.Net.send(conn, status(log, secrets_kept))? }
     let what = "${request.method} $host${without_query(request.target)}"
     let route = ghproxy.policy.route(host, request.method, request.target)
     if route is .Refused {
         note(log, what, "refused")
         return std.sys.Net.send(conn, ghproxy.message.answer("403 Forbidden", "gh-proxy: this request isn't allowed"))?
     }
-    let has_started = false
     try {
-        let code = ghproxy.upstream.exchange(host, request, if route is .WithToken { token } else { "" }) { is_head, bytes =>
-            has_started = true
-            if is_head { std.sys.Net.send(conn, ghproxy.message.relayed_head(bytes))? } else { std.sys.Net.send(conn, bytes)? }
-        }?
+        let code = ghproxy.upstream.relay(host, request, if route is .WithToken { token } else { "" }, conn)?
         note(log, what, "$code")
     } catch {
-        ghproxy.vault.Failure { why } => {
+        ghproxy.connection.Failure { why } => {
             note(log, what, "failed")
-            if !has_started { std.sys.Net.send(conn, ghproxy.message.answer("502 Bad Gateway", "gh-proxy: $why"))? }
+            std.sys.Net.send(conn, ghproxy.message.answer("502 Bad Gateway", "gh-proxy: $why"))?
         }
+        ghproxy.upstream.CutShort { .. } => note(log, what, "cut short")
         std.sys.IoError { .. } => note(log, what, "hung up")
     }
 }
@@ -59,7 +56,7 @@ priv fn without_query(target: str) -> str {
     target[0..end].clone()
 }
 
-priv fn status(log: view std.sync.Shared<std.sync.Mutex<Vec<Entry>>>) -> str {
-    let body = std.sync.Shared.with_mutex(log) { mut recent => std.json.encode(Status { recent: recent.clone() }) }
+priv fn status(log: view std.sync.Shared<std.sync.Mutex<Vec<Entry>>>, secrets_kept: str) -> str {
+    let body = std.sync.Shared.with_mutex(log) { mut recent => std.json.encode(Status { secrets_kept: secrets_kept.clone(), recent: recent.clone() }) }
     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
 }

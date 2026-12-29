@@ -1,0 +1,98 @@
+namespace ghproxy.signing.mac
+
+@repr(C) @derive(Copy) pub struct Range { at: i64, len: i64 }
+
+@target(os: "macos")
+pub shareable extern service Loader {
+    fn find(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn copy(mut out: u64, from: u64, n: u64) = "memcpy"
+    fn trace(request: i32, pid: i32, addr: u64, data: i32) -> i32 = "ptrace"
+}
+
+@target(os: "macos")
+pub shareable extern service Core {
+    fn release(x: u64) = "CFRelease"
+    fn table(alloc: u64, cap: i64, kcb: u64, vcb: u64) -> u64 = "CFDictionaryCreateMutable"
+    fn put(d: u64, k: u64, v: u64) = "CFDictionarySetValue"
+    fn text(alloc: u64, @ptr b: [u8], n: i64, encoding: u32, external: u8) -> u64 = "CFStringCreateWithBytes"
+    fn data(alloc: u64, @ptr b: [u8], n: i64) -> u64 = "CFDataCreate"
+    fn data_len(d: u64) -> i64 = "CFDataGetLength"
+    fn data_copy(d: u64, move range: Range, @ptr mut out: [u8]) = "CFDataGetBytes"
+    fn code(e: u64) -> i64 = "CFErrorGetCode"
+}
+
+@target(os: "macos")
+pub shareable extern service Keys {
+    fn random(attrs: u64, mut err: u64) -> u64 = "SecKeyCreateRandomKey"
+    fn saved(d: u64, attrs: u64, mut err: u64) -> u64 = "SecKeyCreateWithData"
+    fn sign(k: u64, algorithm: u64, message: u64, mut err: u64) -> u64 = "SecKeyCreateSignature"
+    fn external(k: u64, mut err: u64) -> u64 = "SecKeyCopyExternalRepresentation"
+}
+
+pub bundle Frameworks = { Loader, Core, Keys }
+
+const EVERYWHERE: u64 = 18446744073709551614
+const UTF8: u32 = 134217984
+const REFUSE_DEBUGGERS: i32 = 31
+
+pub fn hide_memory() needs { Loader } { let _ = Loader.trace(REFUSE_DEBUGGERS, 0, 0, 0) }
+
+pub fn new_key() -> Vec<u8> needs { Frameworks } fails { ghproxy.signing.Failure } {
+    let err: u64 = 0
+    let attrs = p256()
+    let key = Keys.random(attrs, mut err)
+    Core.release(attrs)
+    if key == 0 { fail refusal(err) }
+    let raw = Keys.external(key, mut err)
+    Core.release(key)
+    if raw == 0 { fail refusal(err) }
+    taken(raw)
+}
+
+pub fn sign(key: [u8], data: [u8]) -> Vec<u8> needs { Frameworks } fails { ghproxy.signing.Failure } {
+    let err: u64 = 0
+    let attrs = p256()
+    Core.put(attrs, constant(c"kSecAttrKeyClass"), constant(c"kSecAttrKeyClassPrivate"))
+    let saved = Core.data(0, key, key.len().to_i64())
+    let opened = Keys.saved(saved, attrs, mut err)
+    Core.release(saved)
+    Core.release(attrs)
+    if opened == 0 { fail refusal(err) }
+    let message = Core.data(0, data, data.len().to_i64())
+    let signature = Keys.sign(opened, constant(c"kSecKeyAlgorithmECDSASignatureMessageX962SHA256"), message, mut err)
+    Core.release(message)
+    Core.release(opened)
+    if signature == 0 { fail refusal(err) }
+    taken(signature)
+}
+
+priv fn refusal(err: u64) -> ghproxy.signing.Failure needs { Core } {
+    let code = if err == 0 { 0 } else { Core.code(err) }
+    if err != 0 { Core.release(err) }
+    ghproxy.signing.Failure { why: "macOS refused the SSH key (error $code)" }
+}
+
+priv fn taken(data: u64) -> Vec<u8> needs { Core } {
+    let n = Core.data_len(data)
+    let out: Vec<u8> = Vec.filled(n.to_u64(), 0u8)
+    if n > 0 { Core.data_copy(data, move Range { at: 0, len: n }, mut out) }
+    Core.release(data)
+    move out
+}
+
+priv fn p256() -> u64 needs { Loader, Core } {
+    let attrs = Core.table(0, 0, Loader.find(EVERYWHERE, c"kCFTypeDictionaryKeyCallBacks"), Loader.find(EVERYWHERE, c"kCFTypeDictionaryValueCallBacks"))
+    let bits = Core.text(0, "256", 3, UTF8, 0)
+    Core.put(attrs, constant(c"kSecAttrKeyType"), constant(c"kSecAttrKeyTypeECSECPrimeRandom"))
+    Core.put(attrs, constant(c"kSecAttrKeySizeInBits"), bits)
+    Core.release(bits)
+    attrs
+}
+
+priv fn constant(name: std.ffi.CStr) -> u64 needs { Loader } {
+    let at = Loader.find(EVERYWHERE, name)
+    assert at != 0
+    let value: u64 = 0
+    Loader.copy(mut value, at, 8)
+    value
+}

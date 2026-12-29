@@ -1,0 +1,30 @@
+namespace ghproxy.signing
+
+pub struct Failure { why: str }
+impl std.Show for Failure { fn show(x: Self, mut s: str) { s.push(x.why) } }
+
+pub const KEY_LENGTH: u64 = 97
+pub const POINT_LENGTH: u64 = 65
+
+pub shareable service Signing {
+    fn new_key() -> Vec<u8> fails { Failure }
+    fn sign(key: [u8], data: [u8]) -> Vec<u8> fails { Failure }
+    fn hide_memory()
+}
+
+pub layer Signing.Mac: Signing needs { ghproxy.signing.mac.Loader, ghproxy.signing.mac.Core, ghproxy.signing.mac.Keys } {
+    fn new_key() -> Vec<u8> fails { Failure } { ghproxy.signing.mac.new_key()? }
+    fn sign(key: [u8], data: [u8]) -> Vec<u8> fails { Failure } { ghproxy.signing.mac.sign(whole(key)?, data)? }
+    fn hide_memory() { ghproxy.signing.mac.hide_memory() }
+}
+
+pub layer Signing.Linux: Signing needs { ghproxy.signing.linux.Crypto } {
+    fn new_key() -> Vec<u8> fails { Failure } { ghproxy.signing.linux.new_key()? }
+    fn sign(key: [u8], data: [u8]) -> Vec<u8> fails { Failure } { ghproxy.signing.linux.sign(whole(key)?, data)? }
+    fn hide_memory() { ghproxy.signing.linux.hide_memory() }
+}
+
+pub fn whole(key: [u8]) -> [u8] fails { Failure } {
+    if key.len() != KEY_LENGTH { fail Failure { why: "the SSH key is damaged" } }
+    key
+}

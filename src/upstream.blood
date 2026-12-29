@@ -1,69 +1,54 @@
 namespace ghproxy.upstream
 
-const FORWARDED: [str; 11] = [
-    "accept", "accept-encoding", "content-type", "user-agent", "x-github-api-version", "graphql-features",
-    "if-none-match", "if-modified-since", "range", "time-zone", "x-github-next-global-id",
-]
+@derive(Copy) pub struct CutShort { status: u64 }
 
-
-
-pub fn exchange(host: str, r: ghproxy.message.Request, token: [u8], on: |bool, [u8]| -> () from { on } fails E) -> i64
-needs { ghproxy.apple.Mac } fails { ghproxy.vault.Failure, E } {
-    let method = ghproxy.apple.text(r.method)
-    let url = ghproxy.apple.url("https://$host${r.target}")
-    if url == 0 { fail ghproxy.vault.Failure { why: "unusual address" } }
-    let version = ghproxy.apple.text("HTTP/1.1")
-    let message = ghproxy.apple.Http.request(0, method, url, version)
-    for h in r.headers { if is_forwarded(h.name) { set(message, h.name, h.value) } }
-    if !token.is_empty() {
-        let line = std.bytes.Bytes.with_capacity(token.len() + 8)
-        line.push_str("Bearer ")
-        line.push_bytes(token)
-        set(message, "Authorization", line.view_of())
-        let spent = line.into_vec()
-        std.crypto.Secret.wipe(std.crypto.Secret.from_mut(mut spent))
-    }
-    if !r.body.is_empty() || r.method == "POST" || r.method == "PUT" || r.method == "PATCH" {
-        let body = ghproxy.apple.data(r.body)
-        ghproxy.apple.Http.body(message, body)
-        ghproxy.apple.Core.release(body)
-        set(message, "Content-Length", "${r.body.len()}")
-    }
-    let stream = ghproxy.apple.Http.stream(0, message)
-    for x in [message, version, url, method] { ghproxy.apple.Core.release(x) }
-    defer ghproxy.apple.Core.release(stream)
-    if ghproxy.apple.Http.open(stream) == 0 { fail ghproxy.vault.Failure { why: "couldn't reach $host" } }
-    defer ghproxy.apple.Http.close(stream)
+pub fn relay(host: str, request: ghproxy.message.Request, token: [u8], conn: std.os.Fd) -> u64
+needs { ghproxy.connection.Curl, std.sys.Net } fails { ghproxy.connection.Failure, CutShort, std.sys.IoError } {
+    let link = ghproxy.connection.open("https://$host", .None)?
+    defer ghproxy.connection.close(link)
+    send(link, host, request, token)?
     let buffer: Vec<u8> = Vec.filled(65536, 0u8)
-    let status: i64 = 0
+    let status: u64 = 0
     loop {
-        let n = ghproxy.apple.Http.read(stream, mut buffer, 65536)
-        if n < 0 { fail ghproxy.vault.Failure { why: "lost the connection to $host" } }
-        if status == 0 {
-            let head = ghproxy.apple.Http.property(stream, ghproxy.apple.constant(c"kCFStreamPropertyHTTPResponseHeader"))
-            if head == 0 { fail ghproxy.vault.Failure { why: "no answer from $host" } }
-            status = ghproxy.apple.Http.status(head)
-            let raw = ghproxy.apple.Http.serialized(head)
-            let text = ghproxy.apple.bytes(raw)
-            ghproxy.apple.Core.release(raw)
-            ghproxy.apple.Core.release(head)
-            on(true, text)?
-        }
+        let n = ghproxy.connection.receive(link, mut buffer) catch { e => if status == 0 { fail e } else { fail CutShort { status } } }
         if n == 0 { break }
-        on(false, buffer[0..n.to_u64()])?
+        if status == 0 { status = ghproxy.message.status_of(buffer.view_of()[0..n]) }
+        std.sys.Net.send(conn, buffer.view_of()[0..n])?
     }
+    if status == 0 { fail ghproxy.connection.Failure { why: "no answer from $host" } }
     status
 }
 
-priv fn set(message: u64, name: str, value: [u8]) needs { ghproxy.apple.Core, ghproxy.apple.Http } {
-    let n = ghproxy.apple.text(name)
-    let v = ghproxy.apple.text(value)
-    ghproxy.apple.Http.header(message, n, v)
-    ghproxy.apple.Core.release(n)
-    ghproxy.apple.Core.release(v)
+pub fn ask(origin: str, authority_file: Option<str>, request: ghproxy.message.Request, secret_header: str) -> ghproxy.message.Reply
+needs { ghproxy.connection.Curl } fails { ghproxy.connection.Failure } {
+    let link = ghproxy.connection.open(origin, authority_file)?
+    defer ghproxy.connection.close(link)
+    let host = origin.replace("https://", "")
+    let message = ghproxy.message.encode(host, request, secret_header)
+    ghproxy.connection.send(link, message)?
+    let raw = std.bytes.Bytes.new()
+    let buffer: Vec<u8> = Vec.filled(65536, 0u8)
+    loop {
+        let n = ghproxy.connection.receive(link, mut buffer)?
+        if n == 0 { break }
+        raw.push_bytes(buffer.view_of()[0..n])
+    }
+    let reply = ghproxy.message.read_reply(raw.view_of())
+    match move reply {
+        .Some(whole) => whole
+        .None => fail ghproxy.connection.Failure { why: "$host sent an unreadable answer" }
+    }
 }
 
-priv fn is_forwarded(name: str) -> bool {
-    for known in FORWARDED { if known == name { return true } }
-    false
+priv fn send(link: ghproxy.connection.Connection, host: str, request: ghproxy.message.Request, token: [u8]) needs { ghproxy.connection.Curl } fails { ghproxy.connection.Failure } {
+    let header = std.bytes.Bytes.new()
+    if !token.is_empty() {
+        header.push_str("Authorization: Bearer ")
+        header.push_bytes(token)
+        header.push_str("\r\n")
+    }
+    let message = ghproxy.message.encode(host, request, header.view_of()).into_vec()
+    let sent = try ghproxy.connection.send(link, message)
+    std.crypto.Secret.wipe(std.crypto.Secret.from_mut(mut message))
+    sent?
 }

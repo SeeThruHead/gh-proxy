@@ -2,5 +2,5 @@ namespace window
 
 test "the window says whether the proxy is running" {
     assert heading(.Stopped) == "Not running"
-    assert heading(.Running(Status { recent: [] })) == "Running"
+    assert heading(.Running(Status { secrets_kept: "on this computer", recent: [] })) == "Running"
 }

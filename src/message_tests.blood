@@ -1,0 +1,24 @@
+namespace ghproxy.message
+
+test "a request is read whole, or not at all" {
+    assert parse("POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nab") is .Err(.More)
+    let read = parse("POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nab")
+    assert read is .Ok(_)
+    assert parse("POST /x HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab") is .Err(.Bad(_))
+    assert parse("GET /x HTTP/1.1\r\nHost: a\nX-Smuggled: b\r\n\r\n") is .Err(.Bad(_))
+    assert parse("GET /x HTTP/1.1\r\n\r\nGET /y HTTP/1.1\r\n\r\n") is .Err(.Bad(_))
+    assert parse("GET http://evil/ HTTP/1.1\r\n\r\n") is .Err(.Bad(_))
+}
+
+test "the caller's own credentials and hop headers are not passed on" {
+    let .Ok(read) = parse("GET /x HTTP/1.1\r\nHost: a\r\nAuthorization: token placeholder\r\nX-HTTP-Method-Override: DELETE\r\nAccept: b\r\n\r\n") else { std.test.fail_msg("unread"); return }
+    let sent = encode("api.github.com", read, "Authorization: Bearer real\r\n").to_str()?
+    assert sent == "GET /x HTTP/1.1\r\nHost: api.github.com\r\nConnection: close\r\naccept: b\r\nAuthorization: Bearer real\r\n\r\n"
+}
+
+test "a chunked reply is put back together, and a cut one is refused" {
+    let .Some(reply) = read_reply("HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\nA\r\n0123456789\r\n0\r\n\r\n") else { std.test.fail_msg("unread"); return }
+    assert reply.status == 201
+    assert reply.body.to_str()? == "abc0123456789"
+    assert read_reply("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabc") is .None
+}

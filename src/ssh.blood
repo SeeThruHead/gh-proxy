@@ -59,7 +59,7 @@ pub fn what_is_signed(data: [u8]) -> str {
 }
 
 pub fn attend(conn: std.os.Fd, log: view std.sync.Shared<std.sync.Mutex<Vec<ghproxy.server.Entry>>>, private: [u8], public: [u8])
-needs { std.sys.Net, ghproxy.apple.Mac } fails { std.sys.IoError } {
+needs { std.sys.Net, ghproxy.signing.Signing } fails { std.sys.IoError } {
     while true {
         let .Some(message) = receive(conn)? else { return }
         std.sys.Net.send(conn, answer(read_ask(message), log, private, public))?
@@ -67,13 +67,13 @@ needs { std.sys.Net, ghproxy.apple.Mac } fails { std.sys.IoError } {
 }
 
 priv fn answer(ask: Ask, log: view std.sync.Shared<std.sync.Mutex<Vec<ghproxy.server.Entry>>>, private: [u8], public: [u8]) -> Vec<u8>
-needs { ghproxy.apple.Mac } {
+needs { ghproxy.signing.Signing } {
     match ask {
         .ListKeys => keys_reply(public)
         .Unknown => failure_reply()
         .Sign { key, data } => {
             if !std.bytes.eq(key, public) { return failure_reply() }
-            let der = try ghproxy.vault.sign(private, data)
+            let der = try ghproxy.signing.Signing.sign(private, data)
             ghproxy.server.note(log, what_is_signed(data), if der is .Ok(_) { "signed" } else { "failed" })
             match der {
                 .Ok(signature) => signed_reply(signature) ?? failure_reply()

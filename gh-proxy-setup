@@ -212,7 +212,7 @@ switch_gh_over() {
   fi
   mkdir -p "$gh_config"
   gh config set http_unix_socket "$folder/gh.sock"
-  printf 'github.com:\n    git_protocol: ssh\n    user: %s\n    oauth_token: placeholder\n' "$user" >> "$gh_config/hosts.yml"
+  printf 'github.com:\n    git_protocol: ssh\n    user: %s\n    oauth_token: placeholder\n    users:\n        %s:\n            oauth_token: placeholder\n' "$user" "$user" >> "$gh_config/hosts.yml"
   chmod 600 "$gh_config/hosts.yml"
 }
 

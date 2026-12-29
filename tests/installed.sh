@@ -8,7 +8,8 @@ shift 2
 expect() {
   local what=$1
   shift
-  if "$@" > /dev/null 2>&1; then echo "ok: $what"; else echo "FAILED: $what"; exit 1; fi
+  local said
+  if said=$("$@" 2>&1); then echo "ok: $what"; else echo "FAILED: $what: $said"; exit 1; fi
 }
 
 refused() { ! "$@"; }

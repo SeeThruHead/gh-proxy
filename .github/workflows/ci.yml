@@ -17,33 +17,33 @@ jobs:
   linux:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install what the build needs
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q clang-19 lld-19 pkg-config libcurl4-openssl-dev libssl-dev \
+          sudo apt-get install -y -q clang-19 lld-19 patchelf pkg-config libcurl4-openssl-dev libssl-dev \
             libwayland-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libxkbcommon-dev \
             libxcb1-dev libxcb-randr0-dev mesa-vulkan-drivers fonts-inter fonts-dejavu-core
           curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           curl -fsSL -o wgpu.zip "https://github.com/gfx-rs/wgpu-native/releases/download/$WGPU_VERSION/wgpu-linux-x86_64-release.zip"
-          mkdir -p "$HOME/wgpu" && unzip -q wgpu.zip -d "$HOME/wgpu" && rm wgpu.zip
+          sudo unzip -q wgpu.zip 'include/*' 'lib/*' -d /usr/local && rm wgpu.zip
+          sudo ldconfig
           mkdir -p "$HOME/cc"
-          printf '#!/bin/sh\nexec clang-19 "$@"\n' > "$HOME/cc/clang"
-          printf '#!/bin/sh\nexec clang-19 -DUI_LINUX_HAS_WGPU=1 -I%s/include -L%s/lib "-Wl,-rpath,\\$ORIGIN" "$@"\n' "$HOME/wgpu" "$HOME/wgpu" > "$HOME/cc/wgpu-clang"
-          chmod +x "$HOME/cc/clang" "$HOME/cc/wgpu-clang"
+          ln -s "$(command -v clang-19)" "$HOME/cc/clang"
+          echo "BLOOD_CC=$HOME/cc/clang" >> "$GITHUB_ENV"
       - name: Check and test
         run: |
-          export BLOOD_CC="$HOME/cc/clang"
           blood check
           blood test
           shellcheck gh-proxy-setup gh-proxy-use-ssh tests/*.sh
       - name: Build
         run: |
           mkdir -p out
-          BLOOD_CC="$HOME/cc/clang" blood build ghproxy.main -o out/gh-proxy
-          (cd window && BLOOD_CC="$HOME/cc/wgpu-clang" blood build window.main -o ../out/gh-proxy-window)
-          cp "$HOME/wgpu/lib/libwgpu_native.so" gh-proxy-setup gh-proxy-use-ssh out/
+          blood build ghproxy.main -o out/gh-proxy
+          (cd window && blood build window.main -o ../out/gh-proxy-window)
+          patchelf --set-rpath '$ORIGIN' out/gh-proxy-window
+          cp /usr/local/lib/libwgpu_native.so gh-proxy-setup gh-proxy-use-ssh out/
       - name: Install it and use it, with the secrets on this machine
         env:
           TOKEN: ${{ github.token }}
@@ -52,12 +52,12 @@ jobs:
         env:
           TOKEN: ${{ github.token }}
         run: tests/openbao.sh out
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: pictures-linux
           path: pictures
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: gh-proxy-linux-x64
           path: out
@@ -65,7 +65,7 @@ jobs:
   macos:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install Blood
         run: |
           curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
@@ -85,12 +85,12 @@ jobs:
         env:
           TOKEN: ${{ github.token }}
         run: tests/installed.sh out macos-files
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: pictures-macos
           path: pictures
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: gh-proxy-macos-arm64
           path: out
@@ -102,8 +102,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v7
         with:
           pattern: gh-proxy-*
           path: built

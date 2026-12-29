@@ -1,0 +1,63 @@
+namespace ghproxy.message
+
+pub struct Header { name: str, value: str }
+pub struct Request { method: str, target: str, headers: Vec<Header>, body: Vec<u8> }
+
+@derive(Eq, Show) pub enum Unread { More, Bad(str) }
+
+const LARGEST_HEAD: u64 = 65536
+const LARGEST_BODY: u64 = 67108864
+
+pub fn Request.header(r: Request, name: str) -> str {
+    for h in r.headers { if h.name == name { return h.value.clone() } }
+    ""
+}
+
+pub fn parse(raw: [u8]) -> Result<Request, Unread> {
+    let head_end = std.bytes.find(raw, 0, raw.len(), b"\r\n\r\n")
+    if head_end == raw.len() { return .Err(if raw.len() > LARGEST_HEAD { .Bad("headers too large") } else { .More }) }
+    let head = std.text.from_utf8_slice(raw[0..head_end]) catch { _ => return .Err(.Bad("unreadable headers")) }
+    let lines = [line.clone() for line in head.split("\r\n")]
+    let first = [word.clone() for word in lines[0].split(" ")]
+    if first.len() != 3 || !first[2].starts_with("HTTP/1.") { return .Err(.Bad("not HTTP")) }
+    let headers: Vec<Header> = []
+    let length: u64 = 0
+    let lengths: u64 = 0
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        let colon = line.find(":") ?? 0
+        if colon == 0 || line.contains("\n") || line.contains("\r") { return .Err(.Bad("unreadable headers")) }
+        let name = line[0..colon].lower()
+        let value = line[colon + 1..line.len()].trim().clone()
+        if name == "transfer-encoding" { return .Err(.Bad("chunked uploads aren't supported")) }
+        if name == "content-length" {
+            lengths += 1
+            length = std.num.parse_u64(value) catch { _ => return .Err(.Bad("unreadable length")) }
+        }
+        headers.push(Header { name: move name, value: move value })
+    }
+    if lengths > 1 { return .Err(.Bad("unreadable length")) }
+    if length > LARGEST_BODY { return .Err(.Bad("request too large")) }
+    let from = head_end + 4
+    if raw.len() < from + length { return .Err(.More) }
+    if raw.len() > from + length { return .Err(.Bad("more than one request")) }
+    .Ok(Request { method: first[0].clone(), target: first[1].clone(), headers: move headers, body: std.slice.to_vec(raw[from..from + length]) })
+}
+
+pub fn relayed_head(raw: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(raw)
+    let out = ""
+    for line in text.split("\r\n") {
+        let lower = line.lower()
+        if line.is_empty() || lower.starts_with("transfer-encoding:") || lower.starts_with("connection:") || lower.starts_with("keep-alive:") { continue }
+        out.push(line)
+        out.push("\r\n")
+    }
+    out.push("Connection: close\r\n\r\n")
+    move out
+}
+
+pub fn answer(status: str, message: str) -> str {
+    let body = "{\"message\":${std.json.encode(message)}}"
+    "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}

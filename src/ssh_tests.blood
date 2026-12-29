@@ -1,0 +1,15 @@
+namespace ghproxy.ssh
+
+test "a signature from the Secure Enclave becomes the two numbers SSH expects" {
+    assert signature_numbers([48, 7, 2, 1, 5, 2, 2, 0, 200]) == .Some([0, 0, 0, 1, 5, 0, 0, 0, 2, 0, 200])
+    assert signature_numbers([48, 7, 2, 1, 5, 2, 2, 0]) is .None
+    assert signature_numbers([]) is .None
+}
+
+test "requests are read whole or not at all" {
+    assert read_ask([11]) == .ListKeys
+    assert read_ask([13, 0, 0, 0, 1, 9, 0, 0, 0, 2, 7, 8, 0, 0, 0, 0]) == .Sign { key: [9], data: [7, 8] }
+    assert read_ask([13, 0, 0, 0, 200, 9]) == .Unknown
+    assert read_ask([17]) == .Unknown
+    assert read_ask([]) == .Unknown
+}

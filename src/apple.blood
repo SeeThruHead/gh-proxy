@@ -1,0 +1,88 @@
+namespace ghproxy.apple
+
+@repr(C) @derive(Copy) pub struct Range { at: i64, len: i64 }
+
+pub shareable extern service Loader {
+    fn find(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn copy(mut out: u64, from: u64, n: u64) = "memcpy"
+    fn trace(request: i32, pid: i32, addr: u64, data: i32) -> i32 = "ptrace"
+}
+
+pub shareable extern service Core {
+    fn release(x: u64) = "CFRelease"
+    fn table(alloc: u64, cap: i64, kcb: u64, vcb: u64) -> u64 = "CFDictionaryCreateMutable"
+    fn put(d: u64, k: u64, v: u64) = "CFDictionarySetValue"
+    fn at(d: u64, k: u64) -> u64 = "CFDictionaryGetValue"
+    fn text(alloc: u64, @ptr b: [u8], n: i64, encoding: u32, external: u8) -> u64 = "CFStringCreateWithBytes"
+    fn encoded(alloc: u64, s: u64, encoding: u32, loss: u8) -> u64 = "CFStringCreateExternalRepresentation"
+    fn data(alloc: u64, @ptr b: [u8], n: i64) -> u64 = "CFDataCreate"
+    fn data_len(d: u64) -> i64 = "CFDataGetLength"
+    fn data_copy(d: u64, move range: Range, @ptr mut out: [u8]) = "CFDataGetBytes"
+    fn url(alloc: u64, @ptr b: [u8], n: i64, encoding: u32, base: u64) -> u64 = "CFURLCreateWithBytes"
+    fn reason(e: u64) -> u64 = "CFErrorCopyDescription"
+}
+
+pub shareable extern service Http {
+    fn request(alloc: u64, method: u64, url: u64, version: u64) -> u64 = "CFHTTPMessageCreateRequest"
+    fn header(m: u64, name: u64, value: u64) = "CFHTTPMessageSetHeaderFieldValue"
+    fn body(m: u64, data: u64) = "CFHTTPMessageSetBody"
+    fn stream(alloc: u64, m: u64) -> u64 = "CFReadStreamCreateForHTTPRequest"
+    fn open(s: u64) -> u8 = "CFReadStreamOpen"
+    fn read(s: u64, @ptr mut out: [u8], n: i64) -> i64 = "CFReadStreamRead"
+    fn property(s: u64, name: u64) -> u64 = "CFReadStreamCopyProperty"
+    fn close(s: u64) = "CFReadStreamClose"
+    fn status(m: u64) -> i64 = "CFHTTPMessageGetResponseStatusCode"
+    fn serialized(m: u64) -> u64 = "CFHTTPMessageCopySerializedMessage"
+}
+
+pub shareable extern service Security {
+    fn random_key(attrs: u64, mut err: u64) -> u64 = "SecKeyCreateRandomKey"
+    fn saved_key(d: u64, attrs: u64, mut err: u64) -> u64 = "SecKeyCreateWithData"
+    fn sign(k: u64, alg: u64, message: u64, mut err: u64) -> u64 = "SecKeyCreateSignature"
+    fn external(k: u64, mut err: u64) -> u64 = "SecKeyCopyExternalRepresentation"
+}
+
+pub bundle Mac = { Loader, Core, Http, Security }
+
+const EVERYWHERE: u64 = 18446744073709551614
+const UTF8: u32 = 134217984
+
+pub fn address(name: std.ffi.CStr) -> u64 needs { Loader } { Loader.find(EVERYWHERE, name) }
+
+pub fn constant(name: std.ffi.CStr) -> u64 needs { Loader } {
+    let at = address(name)
+    assert at != 0
+    let value: u64 = 0
+    Loader.copy(mut value, at, 8)
+    value
+}
+
+pub fn table() -> u64 needs { Loader, Core } {
+    Core.table(0, 0, address(c"kCFTypeDictionaryKeyCallBacks"), address(c"kCFTypeDictionaryValueCallBacks"))
+}
+
+pub fn text(s: [u8]) -> u64 needs { Core } { Core.text(0, s, s.len().to_i64(), UTF8, 0) }
+
+pub fn data(b: [u8]) -> u64 needs { Core } { Core.data(0, b, b.len().to_i64()) }
+
+pub fn url(s: str) -> u64 needs { Core } { Core.url(0, s, s.len().to_i64(), UTF8, 0) }
+
+pub fn bytes(d: u64) -> Vec<u8> needs { Core } {
+    let n = Core.data_len(d)
+    let out: Vec<u8> = Vec.filled(n.to_u64(), 0u8)
+    if n > 0 { Core.data_copy(d, move Range { at: 0, len: n }, mut out) }
+    move out
+}
+
+pub fn explain(err: u64) -> str needs { Core } {
+    if err == 0 { return "no reason given" }
+    let words = Core.reason(err)
+    let encoded = Core.encoded(0, words, UTF8, 63)
+    let said = std.text.from_utf8_lossy(bytes(encoded))
+    Core.release(encoded)
+    Core.release(words)
+    Core.release(err)
+    move said
+}
+
+pub fn refuse_debuggers() needs { Loader } { let _ = Loader.trace(31, 0, 0, 0) }

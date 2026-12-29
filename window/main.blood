@@ -1,0 +1,76 @@
+namespace window
+
+@derive(Copy, Eq) pub enum Msg { Refresh }
+@derive(Copy, Eq) pub enum Win { Main }
+
+@derive(std.Json) pub struct Entry { what: str, outcome: str }
+@derive(std.Json) pub struct Status { recent: Vec<Entry> }
+
+pub enum Proxy { Stopped, Running(Status) }
+pub struct State { proxy: Proxy }
+
+const SHOWN: u64 = 12
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let state = State { proxy: ask() }
+        let r = ui.app.Runner.open<Win, Msg>()
+        defer r.close()
+        while (r.next(mut state, shell, draw) { mut s, move _msg, mut _cmds => s.proxy = ask() }) {}
+        0
+    }
+}
+
+priv fn shell(_s: State, mut sh: ui.app.Shell<Win, Msg>) {
+    sh.window_with(.Main, "GitHub Proxy", ui.app.WindowSpec { theme: ui.tokens.Theme.Light, ..ui.app.WindowSpec.standard(560.0, 460.0) })
+    sh.every("refresh", std.time.millis(1000), .Refresh)
+}
+
+priv fn ask() -> Proxy needs { std.sys.Unix, std.sys.Net } {
+    try {
+        let conn = std.sys.Unix.connect("/var/db/gh-proxy/gh.sock")?
+        defer std.sys.Net.close_quiet(move conn)
+        std.sys.Net.send(conn, "GET /status HTTP/1.1\r\nHost: gh-proxy\r\n\r\n")?
+        let raw = std.bytes.Bytes.new()
+        while std.sys.Net.recv_upto(conn, mut raw, 65536)? != 0 {}
+        let from = std.bytes.find(raw, 0, raw.len(), b"\r\n\r\n") + 4
+        let status: Status = std.json.decode_bytes(raw.view_of()[std.num.min(from, raw.len())..raw.len()])?
+        .Running(status)
+    } catch {
+        std.sys.IoError { .. } | std.json.Bad { .. } => .Stopped
+    }
+}
+
+fn draw(_w: Win, s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.light()
+    let root = v.style(ui.Style { bg: .Some(t.bg), color: .Some(t.text), pad: ui.Insets.all(24.0) })
+    let title = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let section = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.muted) })
+    let text = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.text) })
+    let muted = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let card = v.style(ui.Style { radius: 8.0, bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border), pad: ui.Insets.all(12.0) })
+    v.col("root", ui.Box { h: .Fill, gap: 16.0, style: root }) { mut v =>
+        v.text("title", heading(s.proxy), title)
+        v.text("recent", "Recent requests", section)
+        v.col("log", ui.Box { h: .Fill, gap: 8.0, style: card }) { mut v =>
+            if s.proxy is .Running(status) {
+                if status.recent.is_empty() { v.text("none", "No requests yet", muted) }
+                let n = status.recent.len()
+                for i in 0..std.num.min(n, SHOWN) {
+                    let entry = n - 1 - i
+                    v.row("row$i", ui.Box { gap: 12.0 }) { mut v =>
+                        v.text_box("outcome", status.recent[entry].outcome, .Fixed(64.0), .Hug, muted)
+                        v.text("what", status.recent[entry].what, text)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn heading(proxy: Proxy) -> str {
+    match proxy {
+        .Stopped => "Not running"
+        .Running(_) => "Running"
+    }
+}

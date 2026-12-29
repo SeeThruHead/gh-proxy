@@ -1,0 +1,20 @@
+namespace ghproxy.policy
+
+@derive(Copy, Eq, Show) pub enum Route { WithToken, WithoutToken, Refused }
+
+pub fn route(host: str, method: str, target: str) -> Route {
+    if host == "api.github.com" { return if creates_a_credential(method, target) { .Refused } else { .WithToken } }
+    if host == "uploads.github.com" { return .WithToken }
+    let is_download = host == "github.com" || host == "codeload.github.com" || host.ends_with(".githubusercontent.com") || host.ends_with(".blob.core.windows.net")
+    if is_download && method == "GET" { .WithoutToken } else { .Refused }
+}
+
+priv fn creates_a_credential(method: str, target: str) -> bool {
+    if method == "GET" || method == "HEAD" || method == "DELETE" { return false }
+    let end = target.find("?") ?? target.len()
+    let path = target[0..end].lower()
+    if path.contains("%") && !path.starts_with("/repos/") { return true }
+    let last = path.split("/")
+    let name = last[last.len() - 1].clone()
+    name.contains("%") || name == "" || name == "keys" || name.ends_with("-token") || name == "access_tokens" || name == "authorizations"
+}

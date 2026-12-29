@@ -1,0 +1,132 @@
+namespace ghproxy.ssh
+
+const ALGORITHM: str = "ecdsa-sha2-nistp256"
+const CURVE: str = "nistp256"
+const LARGEST_MESSAGE: u32 = 262144
+
+const FAILURE: u8 = 5
+const LIST_KEYS: u8 = 11
+const KEYS: u8 = 12
+const SIGN: u8 = 13
+const SIGNED: u8 = 14
+
+@derive(Eq) pub enum Ask { ListKeys, Sign { key: Vec<u8>, data: Vec<u8> }, Unknown }
+
+pub fn public_blob(point: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_field(mut out, ALGORITHM)
+    push_field(mut out, CURVE)
+    push_field(mut out, point)
+    out.into_vec()
+}
+
+pub fn public_line(point: [u8]) -> str { "$ALGORITHM ${std.enc.base64_str(public_blob(point), .Standard)} gh-proxy" }
+
+pub fn read_ask(message: [u8]) -> Ask {
+    let r = std.bytes.Reader.new(message)
+    let .Some(kind) = r.u8() else { return .Unknown }
+    if kind == LIST_KEYS { return .ListKeys }
+    if kind != SIGN { return .Unknown }
+    let .Some(key) = take_field(mut r) else { return .Unknown }
+    let .Some(data) = take_field(mut r) else { return .Unknown }
+    .Sign { key: move key, data: move data }
+}
+
+pub fn keys_reply(blob: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(KEYS)
+    out.push_u32_be(1)
+    push_field(mut out, blob)
+    push_field(mut out, "gh-proxy")
+    framed(out.view_of())
+}
+
+pub fn failure_reply() -> Vec<u8> { framed([FAILURE]) }
+
+pub fn signed_reply(der: [u8]) -> Option<Vec<u8>> {
+    let .Some(numbers) = signature_numbers(der) else { return .None }
+    let signature = std.bytes.Bytes.new()
+    push_field(mut signature, ALGORITHM)
+    push_field(mut signature, numbers)
+    let out = std.bytes.Bytes.new()
+    out.push_byte(SIGNED)
+    push_field(mut out, signature.view_of())
+    .Some(framed(out.view_of()))
+}
+
+pub fn what_is_signed(data: [u8]) -> str {
+    if data.len() > 6 && std.bytes.find(data, 0, 6, b"SSHSIG") == 0 { "SSH signature for a commit or file" } else { "SSH sign-in" }
+}
+
+pub fn attend(conn: std.os.Fd, log: view std.sync.Shared<std.sync.Mutex<Vec<ghproxy.server.Entry>>>, private: [u8], public: [u8])
+needs { std.sys.Net, ghproxy.apple.Mac } fails { std.sys.IoError } {
+    while true {
+        let .Some(message) = receive(conn)? else { return }
+        std.sys.Net.send(conn, answer(read_ask(message), log, private, public))?
+    }
+}
+
+priv fn answer(ask: Ask, log: view std.sync.Shared<std.sync.Mutex<Vec<ghproxy.server.Entry>>>, private: [u8], public: [u8]) -> Vec<u8>
+needs { ghproxy.apple.Mac } {
+    match ask {
+        .ListKeys => keys_reply(public)
+        .Unknown => failure_reply()
+        .Sign { key, data } => {
+            if !std.bytes.eq(key, public) { return failure_reply() }
+            let der = try ghproxy.vault.sign(private, data)
+            ghproxy.server.note(log, what_is_signed(data), if der is .Ok(_) { "signed" } else { "failed" })
+            match der {
+                .Ok(signature) => signed_reply(signature) ?? failure_reply()
+                .Err(_) => failure_reply()
+            }
+        }
+    }
+}
+
+priv fn receive(conn: std.os.Fd) -> Option<Vec<u8>> needs { std.sys.Net } fails { std.sys.IoError } {
+    let raw = std.bytes.Bytes.new()
+    if !fill(conn, mut raw, 4)? { return .None }
+    let r = std.bytes.Reader.new(raw.view_of())
+    let size = r.u32_be() ?? 0
+    if size == 0 || size > LARGEST_MESSAGE { return .None }
+    raw.clear()
+    if fill(conn, mut raw, size.to_u64())? { .Some(raw.into_vec()) } else { .None }
+}
+
+priv fn fill(conn: std.os.Fd, mut raw: std.bytes.Bytes, size: u64) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    while raw.len() < size { if std.sys.Net.recv_upto(conn, mut raw, size - raw.len())? == 0 { return false } }
+    true
+}
+
+priv fn push_field(mut out: std.bytes.Bytes, field: [u8]) {
+    out.push_u32_be(field.len().to_u32())
+    out.push_bytes(field)
+}
+
+priv fn take_field(mut r: std.bytes.Reader) -> Option<Vec<u8>> {
+    let .Some(size) = r.u32_be() else { return .None }
+    let .Some(field) = r.take(size.to_u64()) else { return .None }
+    .Some(std.slice.to_vec(field))
+}
+
+priv fn framed(body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_field(mut out, body)
+    out.into_vec()
+}
+
+priv fn signature_numbers(der: [u8]) -> Option<Vec<u8>> {
+    let r = std.bytes.Reader.new(der)
+    if r.u8() != .Some(48) { return .None }
+    let .Some(size) = r.u8() else { return .None }
+    if size.to_u64() != r.remaining() { return .None }
+    let out = std.bytes.Bytes.new()
+    for _ in 0..2u64 {
+        if r.u8() != .Some(2) { return .None }
+        let .Some(n) = r.u8() else { return .None }
+        let .Some(number) = r.take(n.to_u64()) else { return .None }
+        push_field(mut out, number)
+    }
+    if r.remaining() != 0 { return .None }
+    .Some(out.into_vec())
+}

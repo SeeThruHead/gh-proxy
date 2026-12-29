@@ -1,0 +1,8 @@
+Package {
+    name: "ghproxy"
+    entry: "ghproxy.main"
+    ffi: Ffi {
+        symbols: ["dlsym", "memcpy", "ptrace", "CF*", "Sec*"]
+        macos: Link { frameworks: ["Security", "CoreFoundation", "CFNetwork"] }
+    }
+}

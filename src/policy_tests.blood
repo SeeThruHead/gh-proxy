@@ -1,0 +1,27 @@
+namespace ghproxy.policy
+
+test "everything gh does goes through with the token" {
+    assert route("api.github.com", "GET", "/repos/o/r/pulls/1") == .WithToken
+    assert route("api.github.com", "PUT", "/repos/o/r/pulls/1/merge") == .WithToken
+    assert route("api.github.com", "POST", "/graphql") == .WithToken
+    assert route("api.github.com", "DELETE", "/repos/o/r/git/refs/heads/sk%2Fx") == .WithToken
+    assert route("uploads.github.com", "POST", "/repos/o/r/releases/1/assets?name=a%20b") == .WithToken
+}
+
+test "the token goes to GitHub's API and nowhere else" {
+    assert route("github.com", "GET", "/o/r/releases/latest") == .WithoutToken
+    assert route("objects.githubusercontent.com", "GET", "/x") == .WithoutToken
+    assert route("api.github.com.evil.example", "GET", "/") == .Refused
+    assert route("evilgithubusercontent.com", "GET", "/") == .Refused
+    assert route("github.com", "POST", "/login/oauth/access_token") == .Refused
+}
+
+test "nothing can use the token to make another credential" {
+    assert route("api.github.com", "POST", "/repos/o/r/keys") == .Refused
+    assert route("api.github.com", "POST", "/repos/o/r/KEYS?x=1") == .Refused
+    assert route("api.github.com", "POST", "/repos/o/r/key%73") == .Refused
+    assert route("api.github.com", "POST", "/repos/o/r/keys/") == .Refused
+    assert route("api.github.com", "POST", "/user/keys") == .Refused
+    assert route("api.github.com", "POST", "/repos/o/r/actions/runners/registration-token") == .Refused
+    assert route("api.github.com", "GET", "/repos/o/r/keys") == .WithToken
+}
